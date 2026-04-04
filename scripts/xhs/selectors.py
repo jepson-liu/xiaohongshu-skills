@@ -16,6 +16,8 @@ LOGIN_ERR_MSG = ".err-msg"
 
 # ========== 首页 / 搜索 ==========
 FILTER_BUTTON = "div.filter"
+# 搜索结果页顶栏「筛选」，避免单独 div.filter 命中其它模块
+SEARCH_FILTER_TRIGGER = ".search-layout__top .filter"
 FILTER_PANEL = "div.filter-panel"
 
 # ========== Feed 详情 ==========

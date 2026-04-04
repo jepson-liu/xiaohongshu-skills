@@ -21,10 +21,6 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
 if sys.stderr and hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
 logger = logging.getLogger("xhs-cli")
 
 
@@ -440,6 +436,31 @@ def cmd_user_profile(args: argparse.Namespace) -> None:
         browser.close()
 
 
+def cmd_browse_user_feeds(args: argparse.Namespace) -> None:
+    """打开用户主页前几篇笔记，依次点击打开预览弹窗并停留后关闭。"""
+    from xhs.browse_user_feeds import browse_user_profile_feeds
+
+    browser, page = _connect(args)
+    try:
+        xsec = getattr(args, "xsec_token", "") or ""
+        result = browse_user_profile_feeds(
+            page,
+            args.user_id,
+            xsec,
+            max_posts=args.max_posts,
+            count=args.count,
+            dwell_seconds=args.dwell_seconds,
+            dwell_seconds_min=args.dwell_seconds_min,
+            dwell_seconds_max=args.dwell_seconds_max,
+            open_rounds=args.open_rounds,
+            rest_seconds_min=args.rest_seconds_min,
+            rest_seconds_max=args.rest_seconds_max,
+        )
+        _output(result)
+    finally:
+        browser.close()
+
+
 def cmd_post_comment(args: argparse.Namespace) -> None:
     """发表评论。"""
     from xhs.comment import post_comment
@@ -811,8 +832,69 @@ def build_parser() -> argparse.ArgumentParser:
     # user-profile
     sub = subparsers.add_parser("user-profile", help="获取用户主页")
     sub.add_argument("--user-id", required=True)
-    sub.add_argument("--xsec-token", required=True)
+    sub.add_argument("--xsec-token", required=False)
     sub.set_defaults(func=cmd_user_profile)
+
+    # browse-user-feeds
+    sub = subparsers.add_parser(
+        "browse-user-feeds",
+        help="浏览用户主页：取前几篇笔记依次打开预览弹窗、停留后点击外侧关闭",
+    )
+    sub.add_argument("--user-id", required=True, help="用户 ID")
+    sub.add_argument("--xsec-token", default="", help="主页 xsec_token（可选）")
+    sub.add_argument(
+        "--max-posts",
+        type=int,
+        default=2,
+        help="从用户主页列表取前几条作为候选，默认 2",
+    )
+    sub.add_argument(
+        "--count",
+        type=int,
+        default=None,
+        help="实际浏览篇数，默认与候选条数相同；超过候选时以候选为准",
+    )
+    sub.add_argument(
+        "--dwell-seconds",
+        type=float,
+        default=5.0,
+        help="停留基准秒数；未同时指定 dwell-min/max 时在约 0.75–1.25 倍间随机",
+    )
+    sub.add_argument(
+        "--dwell-min-sec",
+        type=float,
+        default=None,
+        dest="dwell_seconds_min",
+        help="每次停留随机下限（秒），需与 dwell-max-sec 同时使用",
+    )
+    sub.add_argument(
+        "--dwell-max-sec",
+        type=float,
+        default=None,
+        dest="dwell_seconds_max",
+        help="每次停留随机上限（秒），需与 dwell-min-sec 同时使用",
+    )
+    sub.add_argument(
+        "--open-rounds",
+        type=int,
+        default=3,
+        help="每篇笔记重复打开预览的次数；>1 时每次关闭弹窗后随机休息再点同一笔记",
+    )
+    sub.add_argument(
+        "--rest-min-sec",
+        type=float,
+        default=3.0,
+        dest="rest_seconds_min",
+        help="两轮打开之间的随机休息下限（秒），仅 open-rounds>1 时生效",
+    )
+    sub.add_argument(
+        "--rest-max-sec",
+        type=float,
+        default=10.0,
+        dest="rest_seconds_max",
+        help="两轮打开之间的随机休息上限（秒）",
+    )
+    sub.set_defaults(func=cmd_browse_user_feeds)
 
     # post-comment
     sub = subparsers.add_parser("post-comment", help="发表评论")
@@ -922,6 +1004,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    from xhs.cli_logging import setup_cli_logging
+
+    log_path = setup_cli_logging("xhs_cli")
+    logger.info("日志文件: %s", log_path)
+
     parser = build_parser()
     args = parser.parse_args()
 

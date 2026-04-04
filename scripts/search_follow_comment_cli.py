@@ -1,0 +1,316 @@
+"""搜索 → 随机多候选关注；已关注则换帖 → 评论。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import random
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from xhs.cli_logging import setup_cli_logging
+from xhs.comment import post_comment
+from xhs.errors import NoFeedsError
+from xhs.follow import follow_feed
+from xhs.human import HUMAN_DELAY, sleep_random
+from xhs.search import search_feeds
+from xhs.types import Feed, FilterOption
+
+if TYPE_CHECKING:
+    from xhs.cdp import Page
+
+# follow_feed 在「目标为关注且当前已关注」时返回的 message（见 xhs/follow.py）
+_FOLLOW_SKIP_ALREADY_FOLLOWED_MSG = "已关注"
+
+logger = logging.getLogger(__name__)
+
+# 未指定关键词或仅希望随机时，从此池择一（与调度器默认行为一致）
+DEFAULT_KEYWORD_POOL: tuple[str, ...] = (
+    "互关",
+    "交朋友",
+    "交个朋友",
+)
+
+DEFAULT_KEYWORD = DEFAULT_KEYWORD_POOL[0]
+
+
+def pick_search_keyword(spec: str) -> str:
+    """解析关键词：空则从 DEFAULT_KEYWORD_POOL 随机；多个用逗号/顿号分隔则随机其一；单个则固定。"""
+    s = spec.strip().replace("、", ",").replace("，", ",")
+    if not s:
+        return random.choice(DEFAULT_KEYWORD_POOL)
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    if not parts:
+        return random.choice(DEFAULT_KEYWORD_POOL)
+    if len(parts) == 1:
+        return parts[0]
+    return random.choice(parts)
+
+
+# 评论由「已关注…」一条 + 短句一条随机拼接（换行连接）
+_COMMENT_PRIMARY_LINES: tuple[str, ...] = (
+    "愿与看到此消息的您结交朋友，關注必茴✨",
+    "愿与看到此消息的您结交朋友，關注必茴🚗",
+    "愿与看到此消息的您结交朋友，關注必茴💻",
+    "愿与看到此消息的您结交朋友，關注必茴👀",
+    "愿与看到此消息的您结交朋友，關注必茴🔗",
+    "愿与看到此消息的您结交朋友，關注必茴☕",
+    "愿与看到此消息的您结交朋友，關注必茴🎉",
+    "愿与看到此消息的您结交朋友，關注必茴👍",
+    "愿与看到此消息的您结交朋友，關注必茴🚀",
+    "愿与看到此消息的您结交朋友，關注必茴🧡",
+)
+
+# 兼容旧用法：未指定评论时的首句样式（实际自动评论请用 build_random_comment）
+DEFAULT_COMMENT = _COMMENT_PRIMARY_LINES[0]
+
+
+def build_random_comment(rng: random.Random | None = None) -> str:
+    """从两组文案各随机选一行，用换行拼接。"""
+    r = rng if rng is not None else random
+    return f"{r.choice(_COMMENT_PRIMARY_LINES)}"
+
+
+def _candidate_feeds_shuffled(feeds: list[Feed], rng: random.Random) -> list[Feed]:
+    """最多取前 10 条，复制后打乱顺序供依次尝试。"""
+    pool = list(feeds[:10])
+    if not pool:
+        raise NoFeedsError()
+    rng.shuffle(pool)
+    return pool
+
+
+def run_search_follow_comment(
+    page: Page,
+    keyword: str,
+    comment: str | None = None,
+    *,
+    filter_option: FilterOption | None = None,
+    startup_delay_seconds: tuple[int, int] | None = None,
+    rng: random.Random | None = None,
+) -> dict:
+    """执行搜索、随机选稿、关注、评论，返回结构化结果。"""
+    r = rng if rng is not None else random
+
+    if startup_delay_seconds is not None:
+        lo, hi = startup_delay_seconds
+        delay = r.randint(lo, hi)
+        logger.info("启动随机延迟 %s 秒（范围 %s–%s）", delay, lo, hi)
+        time.sleep(float(delay))
+
+    feeds = search_feeds(page, keyword, filter_option)
+    logger.info("搜索「%s」得到 %s 条笔记", keyword, len(feeds))
+    candidates = _candidate_feeds_shuffled(feeds, r)
+
+    chosen: Feed | None = None
+    follow_result = None
+    skipped_follow_ids: list[str] = []
+
+    for candidate in candidates:
+        res = follow_feed(page, candidate.id, candidate.xsec_token)
+        if res.message == _FOLLOW_SKIP_ALREADY_FOLLOWED_MSG:
+            skipped_follow_ids.append(candidate.id)
+            logger.info(
+                "笔记 %s 作者已关注，换下一篇随机候选",
+                candidate.id,
+            )
+            sleep_random(*HUMAN_DELAY)
+            continue
+        chosen = candidate
+        follow_result = res
+        break
+
+    if chosen is None or follow_result is None:
+        logger.warning(
+            "关键词「%s」：候选笔记作者均已关注，已跳过 %s 个 feed",
+            keyword,
+            len(skipped_follow_ids),
+        )
+        return {
+            "success": False,
+            "keyword": keyword,
+            "error": "候选笔记作者均已关注，无法再换帖尝试",
+            "skipped_feed_ids": skipped_follow_ids,
+            "comment_sent": False,
+            "comment": "",
+            "follow": None,
+        }
+
+    logger.info("选用笔记 %s 进行评论", chosen.id)
+    text = comment if comment is not None else build_random_comment(rng=r)
+    logger.info("评论正文长度 %s 字符", len(text))
+    post_comment(page, chosen.id, chosen.xsec_token, text)
+
+    out = follow_result.to_dict()
+    result: dict = {
+        "success": bool(out.get("success", True)),
+        "keyword": keyword,
+        "feed_id": chosen.id,
+        "xsec_token": chosen.xsec_token,
+        "comment": text,
+        "comment_sent": True,
+        "follow": out,
+    }
+    if skipped_follow_ids:
+        result["skipped_feed_ids"] = skipped_follow_ids
+    return result
+
+
+def _open_chrome() -> None:
+    """尝试启动 Chrome 浏览器（与 cli 一致）。"""
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            subprocess.Popen([path])
+            return
+    for cmd in [["open", "-a", "Google Chrome"], ["google-chrome"], ["chromium-browser"]]:
+        try:
+            subprocess.Popen(cmd)
+            return
+        except FileNotFoundError:
+            continue
+    logger.warning("找不到 Chrome，请手动打开浏览器")
+
+
+def _ensure_bridge_ready(bridge_url: str) -> None:
+    """确保 bridge 与扩展就绪（standalone 入口使用，不依赖 cli）。"""
+    from xhs.bridge import BridgePage
+
+    probe = BridgePage(bridge_url)
+    if not probe.is_server_running():
+        logger.info("Bridge server 未运行，正在启动...")
+        scripts_dir = Path(__file__).resolve().parent
+        kwargs: dict = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE  # type: ignore[attr-defined]
+        subprocess.Popen(
+            [sys.executable, str(scripts_dir / "bridge_server.py")],
+            **kwargs,
+        )
+        for _ in range(10):
+            time.sleep(1)
+            if probe.is_server_running():
+                logger.info("Bridge server 已启动")
+                break
+        else:
+            logger.warning("Bridge server 启动超时，请手动运行 bridge_server.py")
+
+    if probe.is_extension_connected():
+        return
+
+    logger.info("浏览器扩展未连接，正在打开 Chrome...")
+    _open_chrome()
+    for _ in range(20):
+        time.sleep(1)
+        if probe.is_extension_connected():
+            logger.info("浏览器扩展已连接")
+            return
+    logger.warning("等待扩展连接超时，请确认 Chrome 已安装 XHS Bridge 扩展并已启用")
+
+
+def _parse_filter_ns(ns: argparse.Namespace) -> FilterOption | None:
+    filter_opt = FilterOption(
+        sort_by=ns.sort_by or "",
+        note_type=ns.note_type or "",
+        publish_time=ns.publish_time or "",
+        search_scope=ns.search_scope or "未看过",
+        location=ns.location or "",
+    )
+    has_filter = any(
+        [ns.sort_by, ns.note_type, ns.publish_time, ns.search_scope, ns.location],
+    )
+    return filter_opt if has_filter else None
+
+
+def main(argv: list[str] | None = None) -> None:
+    """独立运行：连接 Bridge → 随机延迟 → 搜索/关注/评论，打印 JSON 后退出。"""
+    log_path = setup_cli_logging("search_follow_comment_cli")
+    logger.info("日志文件: %s", log_path)
+    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+    parser = argparse.ArgumentParser(
+        description="搜索 → 随机候选关注；已关注则换另一篇 → 评论",
+    )
+    parser.add_argument("--keyword", default=DEFAULT_KEYWORD, help="搜索关键词")
+    parser.add_argument(
+        "--comment",
+        default="",
+        help="评论内容；省略则从「已关注…」与短句库中各随机选一句组合",
+    )
+    parser.add_argument("--bridge-url", default="ws://localhost:9333", help="Bridge WebSocket 地址")
+    parser.add_argument(
+        "--no-startup-delay",
+        action="store_true",
+        help="跳过启动随机延迟",
+    )
+    parser.add_argument(
+        "--startup-delay-min-sec",
+        type=int,
+        default=60,
+        help="启动随机延迟下限（秒），默认 60（1 分钟）",
+    )
+    parser.add_argument(
+        "--startup-delay-max-sec",
+        type=int,
+        default=300,
+        help="启动随机延迟上限（秒），默认 300（5 分钟）",
+    )
+    parser.add_argument("--sort-by", help="排序: 综合|最新|最多点赞|最多评论|最多收藏")
+    parser.add_argument("--note-type", help="类型: 不限|视频|图文")
+    parser.add_argument("--publish-time", help="时间: 不限|一天内|一周内|半年内")
+    parser.add_argument("--search-scope", help="范围: 不限|已看过|未看过|已关注")
+    parser.add_argument("--location", help="位置: 不限|同城|附近")
+    ns = parser.parse_args(argv)
+
+    comment = ns.comment.strip() if ns.comment.strip() else None
+    if ns.no_startup_delay:
+        startup_delay: tuple[int, int] | None = None
+    else:
+        startup_delay = (ns.startup_delay_min_sec, ns.startup_delay_max_sec)
+
+    filter_option = _parse_filter_ns(ns)
+
+    from xhs.bridge import BridgePage
+
+    _ensure_bridge_ready(ns.bridge_url)
+    page = BridgePage(ns.bridge_url)
+
+    try:
+        result = run_search_follow_comment(
+            page,
+            keyword=ns.keyword,
+            comment=comment,
+            filter_option=filter_option,
+            startup_delay_seconds=startup_delay,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    except NoFeedsError:
+        logger.warning("没有搜索到可用的笔记")
+        print(
+            json.dumps(
+                {"success": False, "error": "没有搜索到可用的笔记"},
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
+    except Exception as e:
+        logger.exception("执行失败")
+        print(
+            json.dumps({"success": False, "error": str(e)}, ensure_ascii=False, indent=2),
+        )
+
+
+if __name__ == "__main__":
+    main()

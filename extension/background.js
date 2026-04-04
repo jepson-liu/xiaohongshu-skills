@@ -497,8 +497,18 @@ function domExecutor(method, params) {
       if (el) {
         const rect = el.getBoundingClientRect();
         const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-        el.dispatchEvent(new MouseEvent("mouseover", { clientX: x, clientY: y, bubbles: true }));
-        el.dispatchEvent(new MouseEvent("mousemove", { clientX: x, clientY: y, bubbles: true }));
+        const common = { clientX: x, clientY: y, view: window, bubbles: true };
+        if (typeof PointerEvent !== "undefined") {
+          el.dispatchEvent(new PointerEvent("pointerover", {
+            ...common, pointerId: 1, pointerType: "mouse", isPrimary: true,
+          }));
+          el.dispatchEvent(new PointerEvent("pointermove", {
+            ...common, pointerId: 1, pointerType: "mouse", isPrimary: true,
+          }));
+        }
+        el.dispatchEvent(new MouseEvent("mouseover", common));
+        el.dispatchEvent(new MouseEvent("mouseenter", { ...common, bubbles: false }));
+        el.dispatchEvent(new MouseEvent("mousemove", common));
       }
       return null;
     }

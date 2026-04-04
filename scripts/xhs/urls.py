@@ -9,10 +9,11 @@ PUBLISH_URL = "https://creator.xiaohongshu.com/publish/publish?source=official"
 
 
 def make_feed_detail_url(feed_id: str, xsec_token: str) -> str:
-    """构建 feed 详情页 URL。"""
-    return (
-        f"https://www.xiaohongshu.com/explore/{feed_id}?xsec_token={xsec_token}&xsec_source=pc_feed"
-    )
+    """构建 feed 详情页 URL。xsec_token 为空时不拼接该参数。"""
+    params = {"xsec_source": "pc_feed"}
+    if xsec_token:
+        params["xsec_token"] = xsec_token
+    return f"https://www.xiaohongshu.com/explore/{feed_id}?{urlencode(params)}"
 
 
 def make_search_url(keyword: str) -> str:
@@ -22,8 +23,8 @@ def make_search_url(keyword: str) -> str:
 
 
 def make_user_profile_url(user_id: str, xsec_token: str) -> str:
-    """构建用户主页 URL。"""
-    return (
-        f"https://www.xiaohongshu.com/user/profile/{user_id}"
-        f"?xsec_token={xsec_token}&xsec_source=pc_note"
-    )
+    """构建用户主页 URL。xsec_token 为空时不拼接该参数。"""
+    params = {"xsec_source": "pc_note"}
+    if xsec_token:
+        params["xsec_token"] = xsec_token
+    return f"https://www.xiaohongshu.com/user/profile/{user_id}?{urlencode(params)}"

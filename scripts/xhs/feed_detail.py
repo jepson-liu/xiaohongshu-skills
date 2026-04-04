@@ -73,6 +73,26 @@ _REPLY_COUNT_RE = re.compile(r"展开\s*(\d+)\s*条回复")
 _TOTAL_COMMENT_RE = re.compile(r"共(\d+)条评论")
 
 
+def open_feed_detail_page(page: Page, feed_id: str, xsec_token: str) -> None:
+    """打开笔记详情页并做可访问性检查（不加载评论、不解析详情）。"""
+    url = make_feed_detail_url(feed_id, xsec_token)
+    logger.info("打开 feed 详情页: %s", url)
+    for attempt in range(3):
+        try:
+            page.navigate(url)
+            page.wait_for_load()
+            page.wait_dom_stable()
+            break
+        except Exception as e:
+            logger.debug("页面导航重试 #%d: %s", attempt, e)
+            time.sleep(0.5 + random.random())
+    else:
+        raise RuntimeError("页面导航失败")
+
+    sleep_random(800, 1500)
+    _check_page_accessible(page, url)
+
+
 def get_feed_detail(
     page: Page,
     feed_id: str,
@@ -96,8 +116,6 @@ def get_feed_detail(
     if config is None:
         config = CommentLoadConfig()
 
-    url = make_feed_detail_url(feed_id, xsec_token)
-    logger.info("打开 feed 详情页: %s", url)
     logger.info(
         "配置: 点击更多=%s, 回复阈值=%d, 最大评论数=%d, 滚动速度=%s",
         config.click_more_replies,
@@ -106,23 +124,7 @@ def get_feed_detail(
         config.scroll_speed,
     )
 
-    # 导航（含重试）
-    for attempt in range(3):
-        try:
-            page.navigate(url)
-            page.wait_for_load()
-            page.wait_dom_stable()
-            break
-        except Exception as e:
-            logger.debug("页面导航重试 #%d: %s", attempt, e)
-            time.sleep(0.5 + random.random())
-    else:
-        raise RuntimeError("页面导航失败")
-
-    sleep_random(800, 1500)
-
-    # 检查页面可访问性（扫码验证时自动等待重试）
-    _check_page_accessible(page, url)
+    open_feed_detail_page(page, feed_id, xsec_token)
 
     # 加载全部评论
     if load_all_comments:

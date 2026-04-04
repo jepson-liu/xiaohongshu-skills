@@ -9,7 +9,7 @@ import time
 from .cdp import Page
 from .errors import NoFeedsError
 from .human import sleep_random
-from .selectors import FILTER_BUTTON, FILTER_PANEL
+from .selectors import FILTER_BUTTON, FILTER_PANEL, SEARCH_FILTER_TRIGGER
 from .types import Feed, FilterOption
 from .urls import make_search_url
 
@@ -130,18 +130,38 @@ def _wait_for_initial_state(page: Page, timeout: float = 10.0) -> None:
     logger.warning("等待 __INITIAL_STATE__ 超时")
 
 
-def _apply_filters(page: Page, filters: list[tuple[int, int]]) -> None:
-    """应用筛选条件。"""
-    # 悬停筛选按钮
-    page.hover_element(FILTER_BUTTON)
+def _ensure_filter_panel_open(page: Page) -> None:
+    """展开搜索页筛选面板。
 
-    # 等待筛选面板出现
-    deadline = time.monotonic() + 5.0
+    站点常依赖 mouseenter / 真实指针轨迹；扩展里纯 mouseover 可能不够。
+    优先悬停搜索结果顶栏触发器，超时再点击同一元素兜底。
+    """
+    triggers = [SEARCH_FILTER_TRIGGER, FILTER_BUTTON]
+    trigger: str | None = next((t for t in triggers if page.has_element(t)), None)
+    if not trigger:
+        logger.warning("未找到筛选触发器（.search-layout__top .filter 或 div.filter）")
+        return
+
+    page.hover_element(trigger)
+    deadline = time.monotonic() + 2.5
     while time.monotonic() < deadline:
         if page.has_element(FILTER_PANEL):
-            break
-        sleep_random(300, 600)
+            return
+        sleep_random(80, 150)
 
+    page.click_element(trigger)
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        if page.has_element(FILTER_PANEL):
+            return
+        sleep_random(80, 150)
+
+    logger.warning("悬停与点击后仍未检测到 %s，后续筛选项点击可能失败", FILTER_PANEL)
+
+
+def _apply_filters(page: Page, filters: list[tuple[int, int]]) -> None:
+    """应用筛选条件。"""
+    _ensure_filter_panel_open(page)
     # 点击各筛选项
     for filters_index, tags_index in filters:
         selector = (

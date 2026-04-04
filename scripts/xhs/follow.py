@@ -44,6 +44,10 @@ def _toggle_follow(page: Page, feed_id: str, target_followed: bool) -> ActionRes
 
     current_text = _get_follow_button_text(page)
     if not current_text:
+        logger.error(
+            "feed %s 未找到关注按钮，可能已失效或网页结构变更",
+            feed_id,
+        )
         raise RuntimeError("未找到关注按钮，可能已失效或网页结构变更")
 
     followed = _is_followed(current_text)
@@ -51,6 +55,12 @@ def _toggle_follow(page: Page, feed_id: str, target_followed: bool) -> ActionRes
         logger.info("feed %s 已%s，跳过（按钮文案：%s）", feed_id, action_name, current_text)
         return ActionResult(feed_id=feed_id, success=True, message=f"已{action_name}")
 
+    logger.info(
+        "feed %s 准备%s（当前按钮文案：%s）",
+        feed_id,
+        action_name,
+        current_text,
+    )
     page.click_element(FOLLOW_BUTTON_WRAPPER)
     sleep_random(1000, 1800)
 
@@ -71,7 +81,7 @@ def _is_followed(button_text: str) -> bool:
     """根据按钮文案判断是否已关注。"""
     normalized = button_text.strip().replace(" ", "")
     # 仅“已关注”判定为已关注，避免误判其它文案
-    return normalized == FOLLOW_BUTTON_TEXT_FOLLOWED
+    return normalized == FOLLOW_BUTTON_TEXT_FOLLOWED or normalized == "互相关注"
 
 
 def _get_follow_button_text(page: Page) -> str:
