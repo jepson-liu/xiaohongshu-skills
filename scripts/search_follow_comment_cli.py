@@ -14,18 +14,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from xhs.cli_logging import setup_cli_logging
-from xhs.comment import post_comment
 from xhs.errors import NoFeedsError
-from xhs.follow import follow_feed
-from xhs.human import HUMAN_DELAY, sleep_random
-from xhs.search import search_feeds
-from xhs.types import Feed, FilterOption
+from xhs.human import sleep_human_startup_seconds
+from xhs.search_follow_comment import search_follow_comment_feeds
+from xhs.types import FilterOption
 
 if TYPE_CHECKING:
     from xhs.cdp import Page
-
-# follow_feed 在「目标为关注且当前已关注」时返回的 message（见 xhs/follow.py）
-_FOLLOW_SKIP_ALREADY_FOLLOWED_MSG = "已关注"
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +32,10 @@ DEFAULT_KEYWORD_POOL: tuple[str, ...] = (
 )
 
 DEFAULT_KEYWORD = DEFAULT_KEYWORD_POOL[0]
+
+# 搜索页弹窗内：从前 N 条中随机最多操作 M 篇（关注 + 评论），与 search_follow_comment_feeds 一致
+DEFAULT_MODAL_FOLLOW_COMMENT_COUNT = 3
+DEFAULT_MODAL_CANDIDATE_POOL_SIZE = 5
 
 
 def pick_search_keyword(spec: str) -> str:
@@ -76,15 +75,6 @@ def build_random_comment(rng: random.Random | None = None) -> str:
     return f"{r.choice(_COMMENT_PRIMARY_LINES)}"
 
 
-def _candidate_feeds_shuffled(feeds: list[Feed], rng: random.Random) -> list[Feed]:
-    """最多取前 10 条，复制后打乱顺序供依次尝试。"""
-    pool = list(feeds[:10])
-    if not pool:
-        raise NoFeedsError()
-    rng.shuffle(pool)
-    return pool
-
-
 def run_search_follow_comment(
     page: Page,
     keyword: str,
@@ -92,73 +82,69 @@ def run_search_follow_comment(
     *,
     filter_option: FilterOption | None = None,
     startup_delay_seconds: tuple[int, int] | None = None,
+    modal_follow_comment_count: int | None = None,
+    modal_candidate_pool_size: int | None = None,
     rng: random.Random | None = None,
 ) -> dict:
-    """执行搜索、随机选稿、关注、评论，返回结构化结果。"""
+    """搜索并在结果页弹窗内完成关注与评论；返回值仅含实际成功的笔记。
+
+    使用 ``search_follow_comment_feeds`` 的弹窗流程，不再跳转独立详情页。
+    """
     r = rng if rng is not None else random
 
     if startup_delay_seconds is not None:
         lo, hi = startup_delay_seconds
-        delay = r.randint(lo, hi)
-        logger.info("启动随机延迟 %s 秒（范围 %s–%s）", delay, lo, hi)
-        time.sleep(float(delay))
+        delay = sleep_human_startup_seconds(lo, hi, rng=r)
+        logger.info("启动人性化延迟 %.2f 秒（范围 %s–%s）", delay, lo, hi)
 
-    feeds = search_feeds(page, keyword, filter_option)
-    logger.info("搜索「%s」得到 %s 条笔记", keyword, len(feeds))
-    candidates = _candidate_feeds_shuffled(feeds, r)
+    count = (
+        DEFAULT_MODAL_FOLLOW_COMMENT_COUNT
+        if modal_follow_comment_count is None
+        else modal_follow_comment_count
+    )
+    pool = (
+        DEFAULT_MODAL_CANDIDATE_POOL_SIZE
+        if modal_candidate_pool_size is None
+        else modal_candidate_pool_size
+    )
+    if count < 1:
+        raise ValueError("modal_follow_comment_count 须 >= 1")
+    if pool < 1:
+        raise ValueError("modal_candidate_pool_size 须 >= 1")
 
-    chosen: Feed | None = None
-    follow_result = None
-    skipped_follow_ids: list[str] = []
-
-    for candidate in candidates:
-        res = follow_feed(page, candidate.id, candidate.xsec_token)
-        if res.message == _FOLLOW_SKIP_ALREADY_FOLLOWED_MSG:
-            skipped_follow_ids.append(candidate.id)
-            logger.info(
-                "笔记 %s 作者已关注，换下一篇随机候选",
-                candidate.id,
-            )
-            sleep_random(*HUMAN_DELAY)
-            continue
-        chosen = candidate
-        follow_result = res
-        break
-
-    if chosen is None or follow_result is None:
-        logger.warning(
-            "关键词「%s」：候选笔记作者均已关注，已跳过 %s 个 feed",
-            keyword,
-            len(skipped_follow_ids),
-        )
-        return {
-            "success": False,
-            "keyword": keyword,
-            "error": "候选笔记作者均已关注，无法再换帖尝试",
-            "skipped_feed_ids": skipped_follow_ids,
-            "comment_sent": False,
-            "comment": "",
-            "follow": None,
-        }
-
-    logger.info("选用笔记 %s 进行评论", chosen.id)
     text = comment if comment is not None else build_random_comment(rng=r)
-    logger.info("评论正文长度 %s 字符", len(text))
-    post_comment(page, chosen.id, chosen.xsec_token, text)
+    filter_desc = filter_option if filter_option is not None else "默认（未指定筛选）"
 
-    out = follow_result.to_dict()
-    result: dict = {
-        "success": bool(out.get("success", True)),
+    feeds = search_follow_comment_feeds(
+        page,
+        keyword,
+        filter_option,
+        modal_follow_comment_count=count,
+        modal_follow_comment_text=text,
+        modal_candidate_pool_size=pool,
+        rng=r,
+    )
+
+    logger.info(
+        "搜索「%s」弹窗内完成关注+评论 %s 条（候选池前 %s 条），条件：%s",
+        keyword,
+        len(feeds),
+        pool,
+        filter_desc,
+    )
+
+    base: dict = {
+        "success": bool(feeds),
         "keyword": keyword,
-        "feed_id": chosen.id,
-        "xsec_token": chosen.xsec_token,
         "comment": text,
-        "comment_sent": True,
-        "follow": out,
+        "modal_follow_comment_count": count,
+        "modal_candidate_pool_size": pool,
+        "interacted_count": len(feeds),
+        "feeds": [f.to_dict() for f in feeds],
     }
-    if skipped_follow_ids:
-        result["skipped_feed_ids"] = skipped_follow_ids
-    return result
+    if not feeds:
+        base["error"] = "有搜索结果但本轮未能完成任何弹窗内关注与评论"
+    return base
 
 
 def _open_chrome() -> None:
@@ -179,6 +165,26 @@ def _open_chrome() -> None:
         except FileNotFoundError:
             continue
     logger.warning("找不到 Chrome，请手动打开浏览器")
+
+
+def _parse_filter_ns(ns: argparse.Namespace) -> FilterOption | None:
+    filter_opt = FilterOption(
+        sort_by=ns.sort_by or "",
+        note_type=ns.note_type or "",
+        publish_time=ns.publish_time or "",
+        search_scope=ns.search_scope or "未看过",
+        location=ns.location or "",
+    )
+    has_filter = any(
+        [
+            filter_opt.sort_by,
+            filter_opt.note_type,
+            filter_opt.publish_time,
+            filter_opt.search_scope,
+            filter_opt.location,
+        ],
+    )
+    return filter_opt if has_filter else None
 
 
 def _ensure_bridge_ready(bridge_url: str) -> None:
@@ -217,20 +223,6 @@ def _ensure_bridge_ready(bridge_url: str) -> None:
     logger.warning("等待扩展连接超时，请确认 Chrome 已安装 XHS Bridge 扩展并已启用")
 
 
-def _parse_filter_ns(ns: argparse.Namespace) -> FilterOption | None:
-    filter_opt = FilterOption(
-        sort_by=ns.sort_by or "",
-        note_type=ns.note_type or "",
-        publish_time=ns.publish_time or "",
-        search_scope=ns.search_scope or "未看过",
-        location=ns.location or "",
-    )
-    has_filter = any(
-        [ns.sort_by, ns.note_type, ns.publish_time, ns.search_scope, ns.location],
-    )
-    return filter_opt if has_filter else None
-
-
 def main(argv: list[str] | None = None) -> None:
     """独立运行：连接 Bridge → 随机延迟 → 搜索/关注/评论，打印 JSON 后退出。"""
     log_path = setup_cli_logging("search_follow_comment_cli")
@@ -241,13 +233,13 @@ def main(argv: list[str] | None = None) -> None:
         sys.stderr.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
-        description="搜索 → 随机候选关注；已关注则换另一篇 → 评论",
+        description="搜索 → 在结果页弹窗内关注并评论（仅返回实际成功的笔记）",
     )
     parser.add_argument("--keyword", default=DEFAULT_KEYWORD, help="搜索关键词")
     parser.add_argument(
         "--comment",
         default="",
-        help="评论内容；省略则从「已关注…」与短句库中各随机选一句组合",
+        help="弹窗内评论正文；省略则从文案库随机一行",
     )
     parser.add_argument("--bridge-url", default="ws://localhost:9333", help="Bridge WebSocket 地址")
     parser.add_argument(
@@ -258,20 +250,35 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--startup-delay-min-sec",
         type=int,
-        default=60,
-        help="启动随机延迟下限（秒），默认 60（1 分钟）",
+        default=5,
+        help="启动随机延迟下限（秒），默认 5s",
     )
     parser.add_argument(
         "--startup-delay-max-sec",
         type=int,
-        default=300,
-        help="启动随机延迟上限（秒），默认 300（5 分钟）",
+        default=30,
+        help="启动随机延迟上限（秒），默认 30s",
     )
     parser.add_argument("--sort-by", help="排序: 综合|最新|最多点赞|最多评论|最多收藏")
     parser.add_argument("--note-type", help="类型: 不限|视频|图文")
     parser.add_argument("--publish-time", help="时间: 不限|一天内|一周内|半年内")
     parser.add_argument("--search-scope", help="范围: 不限|已看过|未看过|已关注")
     parser.add_argument("--location", help="位置: 不限|同城|附近")
+    parser.add_argument(
+        "--modal-follow-count",
+        type=int,
+        default=DEFAULT_MODAL_FOLLOW_COMMENT_COUNT,
+        help=(
+            f"从前 N 条搜索结果中随机最多操作几条（弹窗内关注+评论），默认 "
+            f"{DEFAULT_MODAL_FOLLOW_COMMENT_COUNT}"
+        ),
+    )
+    parser.add_argument(
+        "--modal-candidate-pool",
+        type=int,
+        default=DEFAULT_MODAL_CANDIDATE_POOL_SIZE,
+        help=f"随机池：只从前几条结果里抽，默认 {DEFAULT_MODAL_CANDIDATE_POOL_SIZE}",
+    )
     ns = parser.parse_args(argv)
 
     comment = ns.comment.strip() if ns.comment.strip() else None
@@ -281,6 +288,11 @@ def main(argv: list[str] | None = None) -> None:
         startup_delay = (ns.startup_delay_min_sec, ns.startup_delay_max_sec)
 
     filter_option = _parse_filter_ns(ns)
+
+    if ns.modal_follow_count < 1:
+        parser.error("modal-follow-count 须 >= 1")
+    if ns.modal_candidate_pool < 1:
+        parser.error("modal-candidate-pool 须 >= 1")
 
     from xhs.bridge import BridgePage
 
@@ -294,6 +306,8 @@ def main(argv: list[str] | None = None) -> None:
             comment=comment,
             filter_option=filter_option,
             startup_delay_seconds=startup_delay,
+            modal_follow_comment_count=ns.modal_follow_count,
+            modal_candidate_pool_size=ns.modal_candidate_pool,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except NoFeedsError:

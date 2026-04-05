@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from xhs.cli_logging import setup_cli_logging
 from xhs.errors import XHSError
+from xhs.human import sleep_human_startup_seconds
 from xhs.notification_follow_back import follow_back_new_followers
 
 if TYPE_CHECKING:
@@ -34,9 +35,8 @@ def run_notification_follow_back(
 
     if startup_delay_seconds is not None:
         lo, hi = startup_delay_seconds
-        delay = r.randint(lo, hi)
-        logger.info("启动随机延迟 %s 秒（范围 %s–%s）", delay, lo, hi)
-        time.sleep(float(delay))
+        delay = sleep_human_startup_seconds(lo, hi, rng=r)
+        logger.info("启动人性化延迟 %.2f 秒（范围 %s–%s）", delay, lo, hi)
 
     result = follow_back_new_followers(page)
     return result.to_dict()
@@ -146,7 +146,6 @@ def main(argv: list[str] | None = None) -> None:
             startup_delay_seconds=startup_delay,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        sys.exit(0 if result.get("success") else 2)
     except XHSError as e:
         logger.error("%s", e)
         print(
@@ -156,7 +155,6 @@ def main(argv: list[str] | None = None) -> None:
                 indent=2,
             ),
         )
-        sys.exit(2)
     except Exception as e:
         logger.exception("执行失败")
         print(
@@ -166,7 +164,6 @@ def main(argv: list[str] | None = None) -> None:
                 indent=2,
             ),
         )
-        sys.exit(2)
 
 
 if __name__ == "__main__":

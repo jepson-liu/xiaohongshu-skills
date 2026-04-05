@@ -37,6 +37,44 @@ def navigation_delay() -> None:
     sleep_random(1000, 2500)
 
 
+# 搜索/列表场景下，换帖或重试关注前的扫视与决策间隔（毫秒）
+FEED_ATTEMPT_GAP_MS = (1200, 3800)
+
+
+def sleep_between_feed_attempts(rng: random.Random | None = None) -> None:
+    """换帖、跳过已关注或关注失败后，模拟看一眼再点下一篇。"""
+    r = rng if rng is not None else random
+    lo, hi = FEED_ATTEMPT_GAP_MS
+    mode = (lo + hi) / 2.0
+    ms = int(r.triangular(lo, hi, mode))
+    if r.random() < 0.14:
+        sleep_random(ms, ms + r.randint(400, 2200))
+    else:
+        sleep_random(ms, ms)
+
+
+def sleep_human_startup_seconds(
+    min_sec: int,
+    max_sec: int,
+    *,
+    rng: random.Random | None = None,
+) -> float:
+    """启动前长等待：三角分布（偏中间）+ 亚秒抖动 + 小概率分心多停几秒。
+
+    返回实际睡眠秒数，便于 CLI 打日志。
+    """
+    r = rng if rng is not None else random
+    lo, hi = float(min_sec), float(max_sec)
+    if hi < lo:
+        lo, hi = hi, lo
+    base = r.triangular(lo, hi, (lo + hi) / 2.0)
+    jitter = r.uniform(0.04, 0.85)
+    distraction = r.uniform(4.0, 22.0) if r.random() < 0.07 else 0.0
+    total = base + jitter + distraction
+    time.sleep(total)
+    return total
+
+
 def get_scroll_interval(speed: str) -> float:
     """根据速度获取滚动间隔（秒）。"""
     if speed == "slow":
